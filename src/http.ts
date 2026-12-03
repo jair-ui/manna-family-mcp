@@ -217,7 +217,8 @@ export function startHttpServer(createServer: () => Server) {
     resourceMetadataUrl: getOAuthProtectedResourceMetadataUrl(MCP_URL),
   });
 
-  app.post("/mcp", bearer, express.json(), async (req, res) => {
+  // Also served at "/" because ChatGPT apps may be registered with the bare service URL.
+  app.post(["/mcp", "/"], bearer, express.json(), async (req, res) => {
     const server = createServer();
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
     res.on("close", () => {
