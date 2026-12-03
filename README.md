@@ -1,6 +1,6 @@
 # Manna Family — Claude AI Integration
 
-This tool connects **Claude Desktop** to the Manna Family app (AppSheet), so you can manage tasks, log time, request PTO, and more — all by just talking to Claude in plain English.
+This tool connects **Claude Desktop** to the Manna Family app (AppSheet), so you can manage tasks, log time, request PTO, and more — all by just talking to Claude in plain English
 
 ---
 
