@@ -219,6 +219,11 @@ export function startHttpServer(createServer: () => Server) {
 
   // Also served at "/" because ChatGPT apps may be registered with the bare service URL.
   app.post(["/mcp", "/"], bearer, express.json(), async (req, res) => {
+    const rpc = Array.isArray(req.body) ? req.body[0] : req.body;
+    const label = [rpc?.method, rpc?.params?.name].filter(Boolean).join(" ") || "unknown";
+    res.on("finish", () => {
+      console.error(`MCP ${req.path} ${label} -> ${res.statusCode} (protocol ${req.get("mcp-protocol-version") ?? "none"})`);
+    });
     const server = createServer();
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
     res.on("close", () => {

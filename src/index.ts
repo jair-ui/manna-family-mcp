@@ -849,6 +849,19 @@ All filters are optional.`,
   },
 ];
 
+// Clients such as ChatGPT treat tools without readOnlyHint as write actions needing approval.
+const annotatedTools: Tool[] = tools.map((tool) => {
+  const readOnly = /^(get|find|search|list)_/.test(tool.name);
+  return {
+    ...tool,
+    annotations: {
+      readOnlyHint: readOnly,
+      destructiveHint: tool.name === "delete_record",
+      openWorldHint: false,
+    },
+  };
+});
+
 // ─── Tool handlers ──────────────────────────────────────────────────────────
 
 async function handleFindRecords(args: { table: string; selector?: string }) {
@@ -1562,7 +1575,7 @@ const server = new Server(
   { capabilities: { tools: {} } }
 );
 
-server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools }));
+server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: annotatedTools }));
 
 server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
   const email = extra.authInfo?.extra?.email;
