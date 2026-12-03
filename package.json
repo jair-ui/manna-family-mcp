@@ -1,6 +1,6 @@
 {
   "name": "manna-family-mcp",
-  "version": "1.4.0",
+  "version": "1.5.0",
   "description": "MCP server for The Manna Family AppSheet app",
   "type": "module",
   "main": "dist/index.js",
@@ -17,10 +17,12 @@
     "prepublishOnly": "npm run build"
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.0.0"
+    "@modelcontextprotocol/sdk": "^1.0.0",
+    "express": "^5.3.0"
   },
   "devDependencies": {
-    "typescript": "^5.4.0",
-    "@types/node": "^20.0.0"
+    "@types/express": "^5.0.6",
+    "@types/node": "^20.0.0",
+    "typescript": "^5.4.0"
   }
 }

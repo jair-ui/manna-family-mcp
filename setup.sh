@@ -9,7 +9,7 @@ set -e
 # When piped (curl | bash), stdin is the pipe — re-download and run with /dev/tty
 if [ ! -t 0 ]; then
   TMP=$(mktemp /tmp/manna-setup.XXXXXX.sh)
-  curl -fsSL "https://raw.githubusercontent.com/jairlopez1/manna-family-mcp/main/setup.sh" -o "$TMP"
+  curl -fsSL "https://raw.githubusercontent.com/jair-ui/manna-family-mcp/main/setup.sh" -o "$TMP"
   bash "$TMP" < /dev/tty
   rm -f "$TMP"
   exit $?

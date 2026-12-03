@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { execSync } from "child_process";
+import { AsyncLocalStorage } from "async_hooks";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import {
@@ -15,8 +16,14 @@ const ACCESS_KEY = process.env.APPSHEET_ACCESS_KEY ?? "";
 const BASE_URL = `https://api.appsheet.com/api/v2/apps/${APP_ID}/tables`;
 
 let cachedUserEmail: string | null | undefined = undefined;
+const IS_HTTP = Boolean(process.env.PORT);
+// In HTTP mode the signed-in user comes from the OAuth token of the current request.
+const requestUser = new AsyncLocalStorage<string>();
 
 function getCurrentUserEmail(): string | null {
+  const signedInUser = requestUser.getStore();
+  if (signedInUser) return signedInUser;
+  if (IS_HTTP) return null;
   if (cachedUserEmail !== undefined) return cachedUserEmail;
   for (const cmd of ["git config --global user.email", "git config user.email"]) {
     try {
@@ -1549,15 +1556,27 @@ async function handleListEnterprises() {
 
 // ─── Server setup ───────────────────────────────────────────────────────────
 
+export function createServer(): Server {
 const server = new Server(
-  { name: "manna-family-appsheet", version: "1.4.0" },
+  { name: "manna-family-appsheet", version: "1.5.0" },
   { capabilities: { tools: {} } }
 );
 
 server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools }));
 
-server.setRequestHandler(CallToolRequestSchema, async (request) => {
-  const { name, arguments: args } = request.params;
+server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
+  const email = extra.authInfo?.extra?.email;
+  if (typeof email === "string") {
+    return requestUser.run(email, () => callTool(request.params));
+  }
+  return callTool(request.params);
+});
+
+return server;
+}
+
+async function callTool(params: { name: string; arguments?: Record<string, unknown> }) {
+  const { name, arguments: args } = params;
   const a = (args ?? {}) as Record<string, unknown>;
 
   try {
@@ -1619,7 +1638,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       isError: true,
     };
   }
-});
+}
 
 // ─── Start ──────────────────────────────────────────────────────────────────
 
@@ -1628,9 +1647,14 @@ async function main() {
     console.error("❌ APPSHEET_ACCESS_KEY is not set. Create a .env file — see .env.example");
     process.exit(1);
   }
+  if (IS_HTTP) {
+    const { startHttpServer } = await import("./http.js");
+    startHttpServer(createServer);
+    return;
+  }
   const transport = new StdioServerTransport();
-  await server.connect(transport);
-  console.error("✅ Manna Family AppSheet MCP Server running (v1.4.0)");
+  await createServer().connect(transport);
+  console.error("✅ Manna Family AppSheet MCP Server running (v1.5.0)");
 }
 
 main().catch((err) => {
