@@ -28,6 +28,8 @@ const ALLOWED_DOMAIN = process.env.ALLOWED_DOMAIN ?? "wearemanna.org";
 
 const GOOGLE_CALLBACK = `${PUBLIC_URL}/oauth/google/callback`;
 const MCP_URL = new URL(`${PUBLIC_URL}/mcp`);
+// ChatGPT may be registered with the bare service URL, so "/" is a resource too.
+const ROOT_URL = new URL(`${PUBLIC_URL}/`);
 const ACCESS_TTL = 60 * 60;
 const REFRESH_TTL = 30 * 24 * 60 * 60;
 
@@ -212,13 +214,27 @@ export function startHttpServer(createServer: () => Server) {
     res.redirect(back.toString());
   });
 
-  const bearer = requireBearerAuth({
+  // RFC 9728 metadata for the root resource ("/.well-known/oauth-protected-resource").
+  // Without it, a client registered at "/" finds no metadata for its own URL and
+  // the "/mcp" metadata names a different resource, which ChatGPT rejects.
+  app.get("/.well-known/oauth-protected-resource", (_req, res) => {
+    res.set("Access-Control-Allow-Origin", "*").json({
+      resource: ROOT_URL.href,
+      authorization_servers: [ROOT_URL.href],
+      resource_name: "Manna Family",
+    });
+  });
+
+  const bearerFor = (resource: URL) => requireBearerAuth({
     verifier: provider,
-    resourceMetadataUrl: getOAuthProtectedResourceMetadataUrl(MCP_URL),
+    resourceMetadataUrl: getOAuthProtectedResourceMetadataUrl(resource),
   });
 
   // Also served at "/" because ChatGPT apps may be registered with the bare service URL.
-  app.post(["/mcp", "/"], bearer, express.json(), async (req, res) => {
+  app.post("/mcp", bearerFor(MCP_URL), express.json(), handleMcp);
+  app.post("/", bearerFor(ROOT_URL), express.json(), handleMcp);
+
+  async function handleMcp(req: express.Request, res: Response) {
     const rpc = Array.isArray(req.body) ? req.body[0] : req.body;
     const label = [rpc?.method, rpc?.params?.name].filter(Boolean).join(" ") || "unknown";
     res.on("finish", () => {
@@ -232,11 +248,20 @@ export function startHttpServer(createServer: () => Server) {
     });
     await server.connect(transport);
     await transport.handleRequest(req, res, req.body);
-  });
+  }
 
-  app.all("/mcp", (_req, res) => {
+  const methodNotAllowed = (_req: express.Request, res: Response) => {
     res.status(405).set("Allow", "POST").send("Method Not Allowed");
+  };
+
+  // This server is stateless: no standalone SSE stream (GET) or sessions (DELETE).
+  // MCP clients must get 405 here, not an HTML page, or they treat the endpoint as broken.
+  app.get("/", (req, res, next) => {
+    if (req.accepts(["text/html", "text/event-stream"]) === "text/event-stream") return methodNotAllowed(req, res);
+    next();
   });
+  app.delete("/", methodNotAllowed);
+  app.all("/mcp", methodNotAllowed);
 
   app.get("/", (_req, res) => {
     res.send("Manna Family MCP is running.");
