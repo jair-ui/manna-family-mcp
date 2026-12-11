@@ -237,8 +237,9 @@ export function startHttpServer(createServer: () => Server) {
   async function handleMcp(req: express.Request, res: Response) {
     const rpc = Array.isArray(req.body) ? req.body[0] : req.body;
     const label = [rpc?.method, rpc?.params?.name].filter(Boolean).join(" ") || "unknown";
+    const user = (req as express.Request & { auth?: AuthInfo }).auth?.extra?.email ?? "unknown";
     res.on("finish", () => {
-      console.error(`MCP ${req.path} ${label} -> ${res.statusCode} (protocol ${req.get("mcp-protocol-version") ?? "none"})`);
+      console.error(`MCP ${req.path} ${label} by ${user} -> ${res.statusCode} (protocol ${req.get("mcp-protocol-version") ?? "none"})`);
     });
     const server = createServer();
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });

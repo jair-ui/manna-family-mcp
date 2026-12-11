@@ -1,6 +1,6 @@
 {
   "name": "manna-family-mcp",
-  "version": "1.5.0",
+  "version": "1.6.0",
   "description": "MCP server for The Manna Family AppSheet app",
   "type": "module",
   "main": "dist/index.js",
@@ -14,7 +14,8 @@
     "build": "tsc",
     "start": "node dist/index.js",
     "dev": "tsc && node dist/index.js",
-    "prepublishOnly": "npm run build"
+    "prepublishOnly": "npm run build",
+    "test": "npm run build && node test/smoke.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.0.0",
