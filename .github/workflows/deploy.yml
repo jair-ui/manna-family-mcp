@@ -1,0 +1,43 @@
+name: Deploy to Cloud Run
+
+# Deploys main after the smoke test passes. Needs one-time setup (see README,
+# "Automatic deploys"): the GCP_WORKLOAD_IDENTITY_PROVIDER and GCP_SERVICE_ACCOUNT
+# repository variables. Until they exist, this workflow skips the deploy.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: deploy
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    if: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER != '' && vars.GCP_SERVICE_ACCOUNT != '' }}
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+      - run: npm ci
+      - run: npm test
+      - uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ vars.GCP_SERVICE_ACCOUNT }}
+      - uses: google-github-actions/setup-gcloud@v2
+      - name: Deploy
+        run: >
+          gcloud run deploy manna-family-mcp --source . --region us-central1
+          --project lateral-ceiling-516614-b4 --quiet
+      - name: Check the live endpoint
+        run: |
+          URL=https://manna-family-mcp-363073432712.us-central1.run.app
+          test "$(curl -s -o /dev/null -w '%{http_code}' $URL/.well-known/oauth-protected-resource/mcp)" = 200
+          test "$(curl -s -o /dev/null -w '%{http_code}' -X POST $URL/mcp)" = 401

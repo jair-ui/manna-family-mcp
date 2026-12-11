@@ -13,15 +13,17 @@ import {
 
 const APP_ID = process.env.APPSHEET_APP_ID ?? "d39f2089-f7d8-4177-a068-321b1174a305";
 const ACCESS_KEY = process.env.APPSHEET_ACCESS_KEY ?? "";
-const BASE_URL = `https://api.appsheet.com/api/v2/apps/${APP_ID}/tables`;
+const API_BASE = (process.env.APPSHEET_API_BASE ?? "https://api.appsheet.com/api/v2").replace(/\/$/, "");
+const BASE_URL = `${API_BASE}/apps/${APP_ID}/tables`;
 
 let cachedUserEmail: string | null | undefined = undefined;
 const IS_HTTP = Boolean(process.env.PORT);
 // In HTTP mode the signed-in user comes from the OAuth token of the current request.
-const requestUser = new AsyncLocalStorage<string>();
+type RequestContext = { email: string; caller?: Promise<Caller> };
+const requestContext = new AsyncLocalStorage<RequestContext>();
 
 function getCurrentUserEmail(): string | null {
-  const signedInUser = requestUser.getStore();
+  const signedInUser = requestContext.getStore()?.email;
   if (signedInUser) return signedInUser;
   if (IS_HTTP) return null;
   if (cachedUserEmail !== undefined) return cachedUserEmail;
@@ -87,7 +89,7 @@ async function appsheetAction(
 
 function guardWritable(table: string) {
   if (READ_ONLY_TABLES.includes(table as TableName)) {
-    throw new Error(`"${table}" is read-only and cannot be written to.`);
+    throw new Error(`${lit(table)} is read-only and cannot be written to.`);
   }
 }
 
@@ -99,6 +101,116 @@ function buildSelector(table: string, filters: string[]): string {
   if (filters.length === 0) return "";
   if (filters.length === 1) return `Filter(${table}, ${filters[0]})`;
   return `Filter(${table}, AND(${filters.join(", ")}))`;
+}
+
+// A user value as an AppSheet string literal. AppSheet expressions have no escape
+// for double quotes, so they are replaced, which keeps input from changing the query.
+function lit(value: unknown): string {
+  return `"${String(value ?? "").replace(/"/g, "'")}"`;
+}
+
+// ─── Access control ─────────────────────────────────────────────────────────
+// Admins (People.Role = "Admin") can see and change everything.
+// Everyone else sees shared reference data (projects, missions, rocks, holidays, …)
+// plus only their own tasks, time, PTO and calendar.
+
+type Caller = { email: string; role: "Admin" | "User"; rowId: string; name: string };
+type Person = { email: string; rowId: string };
+
+class AccessDenied extends Error {}
+
+const ADMIN_ONLY_TOOLS = new Set([
+  "find_records", "get_record", "create_record", "update_record", "delete_record",
+  "get_team_workload", "approve_pto_request", "reject_pto_request",
+]);
+
+const sameEmail = (a: unknown, b: unknown) =>
+  String(a ?? "").trim().toLowerCase() === String(b ?? "").trim().toLowerCase();
+
+async function loadCaller(email: string): Promise<Caller> {
+  const people = await appsheetAction("People", "Find", [], {
+    Selector: `Filter(People, [Email] = ${lit(email)})`,
+  }) as Record<string, unknown>[];
+  const row = Array.isArray(people) ? people.find((p) => sameEmail(p.Email, email)) : undefined;
+  return {
+    email: email.toLowerCase(),
+    role: row?.Role === "Admin" ? "Admin" : "User",
+    rowId: String(row?.["Row ID"] ?? ""),
+    name: String(row?.UserName ?? ""),
+  };
+}
+
+// The signed-in person, looked up once per request.
+async function getCaller(): Promise<Caller> {
+  const email = getCurrentUserEmail();
+  if (!email) throw new AccessDenied("Could not tell who you are. Reconnect the Manna app and sign in again.");
+  const ctx = requestContext.getStore();
+  if (!ctx) return loadCaller(email);
+  ctx.caller ??= loadCaller(email);
+  return ctx.caller;
+}
+
+async function requireAdmin(action: string): Promise<Caller> {
+  const caller = await getCaller();
+  if (caller.role !== "Admin") throw new AccessDenied(`Only Admins can ${action}.`);
+  return caller;
+}
+
+// Resolves who a personal query is about. No input means the caller.
+// Non-admins may only ask about themselves.
+async function targetPerson(input: string | undefined, what: string): Promise<Person> {
+  const caller = await getCaller();
+  if (!input || sameEmail(input, caller.email)) return { email: caller.email, rowId: caller.rowId };
+  const people = await handleFindPerson({ query: input }) as Record<string, unknown>[];
+  const match = Array.isArray(people) ? people[0] : undefined;
+  const person: Person = match
+    ? { email: String(match.Email ?? input), rowId: String(match["Row ID"] ?? "") }
+    : { email: input, rowId: "" };
+  const isSelf = sameEmail(person.email, caller.email) || (caller.rowId !== "" && person.rowId === caller.rowId);
+  if (!isSelf && caller.role !== "Admin") {
+    throw new AccessDenied(`You can only see your own ${what}. Only Admins can look up other people's.`);
+  }
+  return person;
+}
+
+// The caller's own email for a "who did this" field. Only Admins may act for someone else.
+async function actingAs(input: string | undefined, field: string): Promise<string> {
+  const caller = await getCaller();
+  if (!input || sameEmail(input, caller.email)) return caller.email;
+  if (caller.role !== "Admin") throw new AccessDenied(`You can't set ${field} to someone else.`);
+  return input;
+}
+
+// Tasks a non-admin can see: assigned to them (stored as People Row ID) or created by them.
+function ownTaskFilter(caller: Caller): string {
+  const clauses = [`[AssigneeEmail] = ${lit(caller.email)}`, `[CreatedBy] = ${lit(caller.email)}`];
+  if (caller.rowId) clauses.unshift(`[AssigneeEmail] = ${lit(caller.rowId)}`);
+  return `OR(${clauses.join(", ")})`;
+}
+
+function canSeeTask(caller: Caller, task: Record<string, unknown>): boolean {
+  if (caller.role === "Admin") return true;
+  const assignee = String(task.AssigneeEmail ?? "");
+  return (caller.rowId !== "" && assignee === caller.rowId) ||
+    sameEmail(assignee, caller.email) || sameEmail(task.CreatedBy, caller.email);
+}
+
+async function assertTaskAccess(taskId: string): Promise<Record<string, unknown>> {
+  const caller = await getCaller();
+  const tasks = await appsheetAction("Tasks", "Find", [], {
+    Selector: `Filter(Tasks, [TaskID] = ${lit(taskId)})`,
+  }) as Record<string, unknown>[];
+  const task = Array.isArray(tasks) ? tasks[0] : undefined;
+  if (!task || !canSeeTask(caller, task)) {
+    // Same message either way, so non-admins can't probe which TaskIDs exist.
+    throw new AccessDenied(`Task ${taskId} was not found among the tasks you have access to.`);
+  }
+  return task;
+}
+
+async function restrictTasks(filters: string[]): Promise<string[]> {
+  const caller = await getCaller();
+  return caller.role === "Admin" ? filters : [...filters, ownTaskFilter(caller)];
 }
 
 // ─── Tool definitions ───────────────────────────────────────────────────────
@@ -200,7 +312,7 @@ Read-only — never write: TimeFacts, PTO_Policy, OrgHolidays, Resources`,
   // ── High-level convenience tools ─────────────────────────────────────────
   {
     name: "get_current_user",
-    description: "Retrieve the email and database profile of the current user based on Git configuration. ALWAYS call this at the start of every conversation. If it returns no email, immediately ask the user: 'What is your work email (@wearemanna.org)?' before doing anything else. Never assume or default to another person's email.",
+    description: "Returns the signed-in user's email, role (Admin or User) and People profile. Never assume or substitute another person's email.",
     inputSchema: {
       type: "object",
       properties: {},
@@ -320,12 +432,11 @@ IMPORTANT: ProjectID may be a UUID — never invent one. Always get it from get_
   - "Add a time entry: 1.5 hours building the dashboard"
 
 duration_minutes is required. start_at/end_at default to now if omitted.
-If you only have a task name (not a TaskID), call find_records on Tasks first:
-  Filter(Tasks, CONTAINS(LOWER([TaskName]), LOWER("website")))`,
+If you only have a task name (not a TaskID), call search_tasks first.`,
     inputSchema: {
       type: "object",
       properties: {
-        task_id: { type: "string", description: "TaskID. Use find_records on Tasks if you only have the task name." },
+        task_id: { type: "string", description: "TaskID. Use search_tasks if you only have the task name." },
         duration_minutes: { type: "number", description: "Total minutes worked" },
         description: { type: "string", description: "What was done" },
         created_by: { type: "string", description: "Email of person logging time (People.Email). Defaults to current user if omitted." },
@@ -393,15 +504,15 @@ Setting Completed also stamps CompletedAt automatically.`,
   - "Comment on the budget task: waiting on finance"
   - "Leave a note on task T044"
 
-added_by must be the commenter's email (Ref → People). Ask if unknown.`,
+The comment is recorded as the signed-in user.`,
     inputSchema: {
       type: "object",
       properties: {
         task_id: { type: "string", description: "TaskID to comment on" },
         comment_text: { type: "string", description: "The comment content" },
-        added_by: { type: "string", description: "Email of commenter (People.Email). Ask if unknown." },
+        added_by: { type: "string", description: "Admins only: comment on behalf of this email. Defaults to the signed-in user." },
       },
-      required: ["task_id", "comment_text", "added_by"],
+      required: ["task_id", "comment_text"],
     },
   },
   {
@@ -411,7 +522,7 @@ added_by must be the commenter's email (Ref → People). Ask if unknown.`,
   - "What's the status, comments, and time logged on T044?"
   - "Give me a full summary of the budget review task"
 
-If you only have a task name, use find_records on Tasks first to get the TaskID.`,
+If you only have a task name, use search_tasks first to get the TaskID.`,
     inputSchema: {
       type: "object",
       properties: {
@@ -510,7 +621,7 @@ Requester → People (pass email). For CompTime, include comp_time_travel_days i
   - "Show me the org structure"
 
 Enterprises: MBC, MGM, EP. Each has a VisionStatement and EnterpriseProfile.
-To see missions under an enterprise, use find_records on Missions filtered by EnterpriseID.`,
+To see missions under an enterprise, use get_missions with its EnterpriseID.`,
     inputSchema: {
       type: "object",
       properties: {
@@ -621,7 +732,6 @@ Resolves names to People Row IDs automatically.`,
       type: "object",
       properties: {
         request_id: { type: "string", description: "RequestID of the PTO request to approve" },
-        reviewed_by: { type: "string", description: "Email of approving manager. Defaults to current user if omitted." },
         notes: { type: "string", description: "Optional notes or comments on the approval" },
       },
       required: ["request_id"],
@@ -636,7 +746,6 @@ Resolves names to People Row IDs automatically.`,
       type: "object",
       properties: {
         request_id: { type: "string", description: "RequestID of the PTO request to reject" },
-        reviewed_by: { type: "string", description: "Email of reviewing manager. Defaults to current user if omitted." },
         notes: { type: "string", description: "Reason for rejection (recommended)" },
       },
       required: ["request_id"],
@@ -798,7 +907,6 @@ Status values: On Track | Off Track | Done | Missed`,
       properties: {
         rock_id:        { type: "string", description: "RockID to update" },
         status:         { type: "string", enum: ["On Track", "Off Track", "Done", "Missed"] },
-        updated_by:     { type: "string", description: "Email of person updating. Defaults to current user if omitted." },
       },
       required: ["rock_id", "status"],
     },
@@ -849,11 +957,74 @@ All filters are optional.`,
   },
 ];
 
+const USE_WHEN: Record<string, string> = {
+  find_records: "an Admin needs raw rows from a table that no other tool covers",
+  get_record: "an Admin needs one raw row by its primary key",
+  create_record: "an Admin needs to add a row to a table that no other tool covers",
+  update_record: "an Admin needs to edit a row that no other tool covers",
+  delete_record: "an Admin explicitly asks to delete a record",
+  get_current_user: "you need to know who is signed in or their role",
+  start_timer: "the user starts working on a task and wants time tracked",
+  stop_timer: "the user finishes or pauses work on a timed task",
+  get_daily_digest: "the user asks about their day: open tasks, today's events, hours today",
+  find_person: "the user names a person and you need their email",
+  get_projects: "the user asks about projects or you need a ProjectID",
+  create_task: "the user wants to add a new task",
+  log_time: "the user reports time already spent on a task",
+  get_my_tasks: "the user asks for their tasks or what's on their plate",
+  complete_task: "the user says a task is done",
+  update_task_status: "the user moves a task to another status",
+  add_comment: "the user wants to leave a note on a task",
+  get_task_detail: "the user wants everything about one task: comments and time included",
+  get_pto_balance: "the user asks how much PTO they have left",
+  get_time_report: "the user asks for hours by project, enterprise or week",
+  get_team_workload: "an Admin asks about the whole team's open tasks",
+  submit_pto_request: "the user wants to request time off",
+  get_org_context: "the user asks about Manna's enterprises",
+  get_holidays: "the user asks about company holidays",
+  get_pto_policy: "the user asks how much PTO a position gets",
+  get_active_timer: "the user asks whether a timer is running",
+  search_tasks: "the user refers to a task by name or keyword",
+  get_overdue_tasks: "the user asks what is overdue or late",
+  reassign_task: "the user wants a task assigned to someone else",
+  approve_pto_request: "an Admin approves a PTO request",
+  reject_pto_request: "an Admin rejects a PTO request",
+  get_my_time_summary: "the user asks how many hours they logged in a period",
+  get_weekly_digest: "the user wants a summary of their week",
+  get_missions: "the user asks about missions",
+  get_initiatives: "the user asks about initiatives",
+  get_rocks: "the user asks about Rocks (quarterly goals)",
+  get_rock_detail: "the user asks about one specific Rock",
+  get_overdue_rocks: "the user asks which Rocks are late or missed",
+  create_rock: "the user wants to set a new quarterly Rock",
+  update_rock_status: "the user reports progress on a Rock",
+  get_enterprise_vision: "the user asks about an enterprise's vision",
+  list_enterprises: "you need an EnterpriseID",
+  get_calendar_events: "the user asks what's on their calendar",
+};
+
+// Tools whose result is always a list of rows; they return { items: [...] } as structured content.
+const LIST_TOOLS = new Set([
+  "find_records", "find_person", "get_projects", "get_my_tasks", "search_tasks", "get_overdue_tasks",
+  "get_team_workload", "get_holidays", "get_pto_policy", "get_calendar_events", "get_missions",
+  "get_initiatives", "get_rocks", "get_rock_detail", "get_overdue_rocks", "list_enterprises",
+  "get_time_report", "get_org_context",
+]);
+
+const ROWS_SCHEMA = {
+  type: "object" as const,
+  properties: { items: { type: "array", items: { type: "object" } } },
+  required: ["items"],
+};
+
 // Clients such as ChatGPT treat tools without readOnlyHint as write actions needing approval.
 const annotatedTools: Tool[] = tools.map((tool) => {
   const readOnly = /^(get|find|search|list)_/.test(tool.name);
+  const adminNote = ADMIN_ONLY_TOOLS.has(tool.name) ? " Admins only." : "";
   return {
     ...tool,
+    description: `Use this when ${USE_WHEN[tool.name]}.${adminNote}\n\n${tool.description}`,
+    ...(LIST_TOOLS.has(tool.name) && { outputSchema: ROWS_SCHEMA }),
     annotations: {
       readOnlyHint: readOnly,
       destructiveHint: tool.name === "delete_record",
@@ -862,19 +1033,25 @@ const annotatedTools: Tool[] = tools.map((tool) => {
   };
 });
 
+const missing = tools.filter((t) => !USE_WHEN[t.name]).map((t) => t.name);
+if (missing.length) throw new Error(`USE_WHEN is missing: ${missing.join(", ")}`);
+
 // ─── Tool handlers ──────────────────────────────────────────────────────────
 
 async function handleFindRecords(args: { table: string; selector?: string }) {
+  await requireAdmin("query raw tables");
   const properties: Record<string, unknown> = {};
   if (args.selector) properties.Selector = args.selector;
   return appsheetAction(args.table, "Find", [], properties);
 }
 
 async function handleGetRecord(args: { table: string; key_column: string; key_value: string }) {
+  await requireAdmin("read raw records");
   return appsheetAction(args.table, "Find", [{ [args.key_column]: args.key_value }]);
 }
 
 async function handleCreateRecord(args: { table: string; data: Record<string, unknown> }) {
+  await requireAdmin("create raw records");
   guardWritable(args.table);
   return appsheetAction(args.table, "Add", [args.data]);
 }
@@ -882,12 +1059,14 @@ async function handleCreateRecord(args: { table: string; data: Record<string, un
 async function handleUpdateRecord(args: {
   table: string; key_column: string; key_value: string; updates: Record<string, unknown>;
 }) {
+  await requireAdmin("edit raw records");
   guardWritable(args.table);
   const row = { [args.key_column]: args.key_value, ...args.updates };
   return appsheetAction(args.table, "Edit", [row]);
 }
 
 async function handleDeleteRecord(args: { table: string; key_column: string; key_value: string }) {
+  await requireAdmin("delete records");
   guardWritable(args.table);
   return appsheetAction(args.table, "Delete", [{ [args.key_column]: args.key_value }]);
 }
@@ -895,9 +1074,22 @@ async function handleDeleteRecord(args: { table: string; key_column: string; key
 async function handleFindPerson(args: { query: string }) {
   const isEmail = args.query.includes("@");
   const selector = isEmail
-    ? `Filter(People, [Email] = "${args.query}")`
-    : `Filter(People, CONTAINS(LOWER([UserName]), LOWER("${args.query}")))`;
+    ? `Filter(People, [Email] = ${lit(args.query)})`
+    : `Filter(People, CONTAINS(LOWER([UserName]), LOWER(${lit(args.query)})))`;
   return appsheetAction("People", "Find", [], { Selector: selector });
+}
+
+// The People table holds PTO balances, roles and other personal fields.
+// Non-admins only get the directory fields needed to refer to someone.
+const DIRECTORY_FIELDS = ["Row ID", "Email", "UserName", "JobTitle", "Position"];
+
+async function handleFindPersonTool(args: { query: string }) {
+  const caller = await getCaller();
+  const people = await handleFindPerson(args) as Record<string, unknown>[];
+  if (caller.role === "Admin" || !Array.isArray(people)) return people;
+  return people.map((p) => sameEmail(p.Email, caller.email)
+    ? p
+    : Object.fromEntries(DIRECTORY_FIELDS.filter((f) => f in p).map((f) => [f, p[f]])));
 }
 
 async function resolvePeopleRowId(queryOrEmail: string): Promise<string> {
@@ -916,8 +1108,8 @@ async function resolvePeopleRowId(queryOrEmail: string): Promise<string> {
 
 async function handleGetProjects(args: { status?: string; name_search?: string }) {
   const filters: string[] = [];
-  if (args.status) filters.push(`[Status] = "${args.status}"`);
-  if (args.name_search) filters.push(`CONTAINS(LOWER([ProjectName]), LOWER("${args.name_search}"))`);
+  if (args.status) filters.push(`[Status] = ${lit(args.status)}`);
+  if (args.name_search) filters.push(`CONTAINS(LOWER([ProjectName]), LOWER(${lit(args.name_search)}))`);
   const properties: Record<string, unknown> = {};
   const sel = buildSelector("Projects", filters);
   if (sel) properties.Selector = sel;
@@ -930,10 +1122,7 @@ async function handleCreateTask(args: {
   status?: string; task_id?: string; repeat?: string;
   mission_id?: string; task_type?: string;
 }) {
-  const createdBy = args.created_by || getCurrentUserEmail();
-  if (!createdBy) {
-    throw new Error("created_by is required (and could not be automatically detected).");
-  }
+  const createdBy = await actingAs(args.created_by, "created_by");
   const row: Record<string, unknown> = {
     TaskName: args.task_name,
     Status: args.status ?? "To Do",
@@ -957,10 +1146,8 @@ async function handleLogTime(args: {
   task_id: string; duration_minutes: number; description?: string;
   created_by?: string; start_at?: string; end_at?: string;
 }) {
-  const createdBy = args.created_by || getCurrentUserEmail();
-  if (!createdBy) {
-    throw new Error("created_by is required (and could not be automatically detected).");
-  }
+  const createdBy = await actingAs(args.created_by, "created_by");
+  await assertTaskAccess(args.task_id);
   const now = new Date();
   const endAt = args.end_at ?? nowIso();
   const startAt = args.start_at ?? new Date(now.getTime() - args.duration_minutes * 60_000)
@@ -980,18 +1167,16 @@ async function handleLogTime(args: {
 }
 
 async function handleGetMyTasks(args: { assignee_email?: string; status?: string; project_id?: string }) {
-  const email = args.assignee_email || getCurrentUserEmail();
-  if (!email) {
-    throw new Error("assignee_email is required (and could not be automatically detected).");
-  }
-  const rowId = await resolvePeopleRowId(email);
-  const filters = [`[AssigneeEmail] = "${rowId}"`];
-  if (args.status)     filters.push(`[Status] = "${args.status}"`);
-  if (args.project_id) filters.push(`[ProjectID] = "${args.project_id}"`);
+  const person = await targetPerson(args.assignee_email, "tasks");
+  const rowId = person.rowId || await resolvePeopleRowId(person.email);
+  const filters = [`[AssigneeEmail] = ${lit(rowId)}`];
+  if (args.status)     filters.push(`[Status] = ${lit(args.status)}`);
+  if (args.project_id) filters.push(`[ProjectID] = ${lit(args.project_id)}`);
   return appsheetAction("Tasks", "Find", [], { Selector: buildSelector("Tasks", filters) });
 }
 
 async function handleCompleteTask(args: { task_id: string }) {
+  await assertTaskAccess(args.task_id);
   return appsheetAction("Tasks", "Edit", [{
     TaskID: args.task_id,
     Status: "Completed",
@@ -1000,40 +1185,39 @@ async function handleCompleteTask(args: { task_id: string }) {
 }
 
 async function handleUpdateTaskStatus(args: { task_id: string; status: string }) {
+  await assertTaskAccess(args.task_id);
   const row: Record<string, unknown> = { TaskID: args.task_id, Status: args.status };
   if (args.status === "Completed") row.CompletedAt = nowIso();
   return appsheetAction("Tasks", "Edit", [row]);
 }
 
-async function handleAddComment(args: { task_id: string; comment_text: string; added_by: string }) {
+async function handleAddComment(args: { task_id: string; comment_text: string; added_by?: string }) {
+  const addedBy = await actingAs(args.added_by, "added_by");
+  await assertTaskAccess(args.task_id);
   const commentId = `C${Date.now().toString().slice(-8)}`;
   return appsheetAction("Comments", "Add", [{
     CommentID: commentId,
     TaskID: args.task_id,
     CommentText: args.comment_text,
-    AddedBy: args.added_by,
+    AddedBy: addedBy,
     CreatedAt: nowIso(),
   }]);
 }
 
 async function handleGetTaskDetail(args: { task_id: string }) {
-  const taskSel    = `Filter(Tasks,       [TaskID] = "${args.task_id}")`;
-  const commentSel = `Filter(Comments,    [TaskID] = "${args.task_id}")`;
-  const timeSel    = `Filter(TimeEntries, [TaskID] = "${args.task_id}")`;
-  const [task, comments, timeEntries] = await Promise.all([
-    appsheetAction("Tasks",       "Find", [], { Selector: taskSel }),
+  const task = await assertTaskAccess(args.task_id);
+  const commentSel = `Filter(Comments,    [TaskID] = ${lit(args.task_id)})`;
+  const timeSel    = `Filter(TimeEntries, [TaskID] = ${lit(args.task_id)})`;
+  const [comments, timeEntries] = await Promise.all([
     appsheetAction("Comments",    "Find", [], { Selector: commentSel }),
     appsheetAction("TimeEntries", "Find", [], { Selector: timeSel }),
   ]);
-  return { task, comments, timeEntries };
+  return { task: [task], comments, timeEntries };
 }
 
 async function handleGetPtoBalance(args: { email?: string }) {
-  const email = args.email || getCurrentUserEmail();
-  if (!email) {
-    throw new Error("email is required (and could not be automatically detected).");
-  }
-  const selector = `Filter(People, [Email] = "${email}")`;
+  const person = await targetPerson(args.email, "PTO balance");
+  const selector = `Filter(People, [Email] = ${lit(person.email)})`;
   return appsheetAction("People", "Find", [], { Selector: selector });
 }
 
@@ -1041,13 +1225,18 @@ async function handleGetTimeReport(args: {
   user_email?: string; project_name?: string; enterprise_name?: string;
   from_date?: string; to_date?: string; week_start?: string;
 }) {
+  const caller = await getCaller();
+  // Non-admins only ever get their own time; admins get everyone unless they filter.
+  const userEmail = caller.role === "Admin"
+    ? args.user_email
+    : (await targetPerson(args.user_email, "time")).email;
   const filters: string[] = [];
-  if (args.user_email)      filters.push(`[UserEmail] = "${args.user_email}"`);
-  if (args.project_name)    filters.push(`CONTAINS([ProjectName], "${args.project_name}")`);
-  if (args.enterprise_name) filters.push(`CONTAINS([EnterpriseName], "${args.enterprise_name}")`);
-  if (args.from_date)       filters.push(`[Date] >= "${args.from_date}"`);
-  if (args.to_date)         filters.push(`[Date] <= "${args.to_date}"`);
-  if (args.week_start)      filters.push(`[WeekStart] = "${args.week_start}"`);
+  if (userEmail)            filters.push(`[UserEmail] = ${lit(userEmail)}`);
+  if (args.project_name)    filters.push(`CONTAINS([ProjectName], ${lit(args.project_name)})`);
+  if (args.enterprise_name) filters.push(`CONTAINS([EnterpriseName], ${lit(args.enterprise_name)})`);
+  if (args.from_date)       filters.push(`[Date] >= ${lit(args.from_date)}`);
+  if (args.to_date)         filters.push(`[Date] <= ${lit(args.to_date)}`);
+  if (args.week_start)      filters.push(`[WeekStart] = ${lit(args.week_start)}`);
   const properties: Record<string, unknown> = {};
   const sel = buildSelector("TimeFacts", filters);
   if (sel) properties.Selector = sel;
@@ -1055,13 +1244,14 @@ async function handleGetTimeReport(args: {
 }
 
 async function handleGetTeamWorkload(args: { status?: string; project_id?: string }) {
+  await requireAdmin("see the whole team's workload");
   const filters: string[] = [];
   if (args.status) {
-    filters.push(`[Status] = "${args.status}"`);
+    filters.push(`[Status] = ${lit(args.status)}`);
   } else {
     filters.push(`IN([Status], {"To Do", "In Progress", "Blocked"})`);
   }
-  if (args.project_id) filters.push(`[ProjectID] = "${args.project_id}"`);
+  if (args.project_id) filters.push(`[ProjectID] = ${lit(args.project_id)}`);
   return appsheetAction("Tasks", "Find", [], { Selector: buildSelector("Tasks", filters) });
 }
 
@@ -1071,10 +1261,7 @@ async function handleSubmitPtoRequest(args: {
   emergency?: boolean; half_portion?: string;
   comp_time_travel_days?: number; request_id?: string;
 }) {
-  const requesterEmail = args.requester_email || getCurrentUserEmail();
-  if (!requesterEmail) {
-    throw new Error("requester_email is required (and could not be automatically detected).");
-  }
+  const requesterEmail = await actingAs(args.requester_email, "requester_email");
   const requestId = args.request_id ?? `PTO${Date.now().toString().slice(-8)}`;
   return appsheetAction("PTO_Requests", "Add", [{
     RequestID: requestId,
@@ -1095,15 +1282,15 @@ async function handleSubmitPtoRequest(args: {
 async function handleGetOrgContext(args: { enterprise_name?: string }) {
   const properties: Record<string, unknown> = {};
   if (args.enterprise_name) {
-    properties.Selector = `Filter(Enterprises, CONTAINS(LOWER([EnterpriseName]), LOWER("${args.enterprise_name}")))`;
+    properties.Selector = `Filter(Enterprises, CONTAINS(LOWER([EnterpriseName]), LOWER(${lit(args.enterprise_name)})))`;
   }
   return appsheetAction("Enterprises", "Find", [], properties);
 }
 
 async function handleGetHolidays(args: { from_date?: string; to_date?: string }) {
   const filters: string[] = [];
-  if (args.from_date) filters.push(`[Date] >= "${args.from_date}"`);
-  if (args.to_date)   filters.push(`[Date] <= "${args.to_date}"`);
+  if (args.from_date) filters.push(`[Date] >= ${lit(args.from_date)}`);
+  if (args.to_date)   filters.push(`[Date] <= ${lit(args.to_date)}`);
   const properties: Record<string, unknown> = {};
   const sel = buildSelector("OrgHolidays", filters);
   if (sel) properties.Selector = sel;
@@ -1113,7 +1300,7 @@ async function handleGetHolidays(args: { from_date?: string; to_date?: string })
 async function handleGetPtoPolicy(args: { position?: string }) {
   const properties: Record<string, unknown> = {};
   if (args.position) {
-    properties.Selector = `Filter(PTO_Policy, [Position] = "${args.position}")`;
+    properties.Selector = `Filter(PTO_Policy, [Position] = ${lit(args.position)})`;
   }
   return appsheetAction("PTO_Policy", "Find", [], properties);
 }
@@ -1121,16 +1308,12 @@ async function handleGetPtoPolicy(args: { position?: string }) {
 async function handleGetCalendarEvents(args: {
   user_email?: string; from_date?: string; to_date?: string; project_id?: string;
 }) {
-  const email = args.user_email || getCurrentUserEmail();
-  const filters: string[] = [];
-  if (email)            filters.push(`[UserEmail] = "${email}"`);
-  if (args.from_date)   filters.push(`[StartAt] >= "${args.from_date}"`);
-  if (args.to_date)     filters.push(`[StartAt] <= "${args.to_date}"`);
-  if (args.project_id)  filters.push(`[ProjectID_Suggested] = "${args.project_id}"`);
-  const properties: Record<string, unknown> = {};
-  const sel = buildSelector("CalendarEvents", filters);
-  if (sel) properties.Selector = sel;
-  return appsheetAction("CalendarEvents", "Find", [], properties);
+  const person = await targetPerson(args.user_email, "calendar");
+  const filters: string[] = [`[UserEmail] = ${lit(person.email)}`];
+  if (args.from_date)   filters.push(`[StartAt] >= ${lit(args.from_date)}`);
+  if (args.to_date)     filters.push(`[StartAt] <= ${lit(args.to_date)}`);
+  if (args.project_id)  filters.push(`[ProjectID_Suggested] = ${lit(args.project_id)}`);
+  return appsheetAction("CalendarEvents", "Find", [], { Selector: buildSelector("CalendarEvents", filters) });
 }
 
 async function handleGetCurrentUser() {
@@ -1138,29 +1321,23 @@ async function handleGetCurrentUser() {
   if (!email) {
     return {
       email: null,
+      role: null,
       profile: null,
-      warning: "No work email detected. Git is not configured on this machine. Ask the user for their @wearemanna.org email before proceeding with any task."
+      warning: "Could not tell who is signed in. Ask the user to reconnect the Manna app.",
     };
   }
-  try {
-    const people = await handleFindPerson({ query: email }) as Record<string, unknown>[];
-    if (people && people.length > 0) {
-      return { email, profile: people[0] };
-    }
-  } catch {
-    // ignore
-  }
-  return { email, profile: null };
+  const caller = await getCaller();
+  const people = await handleFindPerson({ query: email }) as Record<string, unknown>[];
+  const profile = Array.isArray(people) ? people.find((p) => sameEmail(p.Email, email)) ?? null : null;
+  return { email: caller.email, role: caller.role, profile };
 }
 
 async function handleStartTimer(args: { task_id: string; description?: string; created_by?: string }) {
-  const createdBy = args.created_by || getCurrentUserEmail();
-  if (!createdBy) {
-    throw new Error("created_by email is required (and could not be automatically detected).");
-  }
+  const createdBy = await actingAs(args.created_by, "created_by");
+  await assertTaskAccess(args.task_id);
 
   // Check if there's already an active running timer for this user
-  const checkSel = `Filter(TimeEntries, AND([CreatedBy] = "${createdBy}", ISBLANK([EndAt])))`;
+  const checkSel = `Filter(TimeEntries, AND([CreatedBy] = ${lit(createdBy)}, ISBLANK([EndAt])))`;
   const openTimers = await appsheetAction("TimeEntries", "Find", [], { Selector: checkSel }) as Record<string, unknown>[];
   if (Array.isArray(openTimers) && openTimers.length > 0) {
     throw new Error(`You already have a running timer on task "${openTimers[0].TaskID}". Stop it first.`);
@@ -1182,18 +1359,15 @@ async function handleStartTimer(args: { task_id: string; description?: string; c
 }
 
 async function handleStopTimer(args: { task_id?: string; description?: string }) {
-  const email = getCurrentUserEmail();
-  if (!email) {
-    throw new Error("Could not detect current user email to stop active timer.");
-  }
+  const { email } = await getCaller();
 
   // Find the user's active timer
   const filters = [
-    `[CreatedBy] = "${email}"`,
+    `[CreatedBy] = ${lit(email)}`,
     `ISBLANK([EndAt])`
   ];
   if (args.task_id) {
-    filters.push(`[TaskID] = "${args.task_id}"`);
+    filters.push(`[TaskID] = ${lit(args.task_id)}`);
   }
 
   const checkSel = buildSelector("TimeEntries", filters);
@@ -1204,12 +1378,11 @@ async function handleStopTimer(args: { task_id?: string; description?: string })
 
   const activeTimer = openTimers[0];
   const startAtStr = activeTimer.StartAt as string;
-  
+
   // AppSheet date format is MM/DD/YYYY HH:MM:SS or YYYY-MM-DD HH:MM:SS. We need to normalize it for JS parsing.
-  // Standard format from nowIso() is "YYYY-MM-DD HH:MM:SS" which JS Date can parse if we change space to 'T' or let JS parse it.
   const startAt = new Date(startAtStr.replace(" ", "T"));
   const now = new Date();
-  
+
   let duration = 0;
   if (!isNaN(startAt.getTime())) {
     duration = Math.max(1, Math.round((now.getTime() - startAt.getTime()) / 60_000));
@@ -1228,37 +1401,29 @@ async function handleStopTimer(args: { task_id?: string; description?: string })
 }
 
 async function handleGetDailyDigest(args: { user_email?: string }) {
-  const email = args.user_email || getCurrentUserEmail();
-  if (!email) {
-    throw new Error("user_email is required (and could not be automatically detected).");
-  }
-
-  const rowId = await resolvePeopleRowId(email);
+  const person = await targetPerson(args.user_email, "daily digest");
+  const email = person.email;
+  const rowId = person.rowId || await resolvePeopleRowId(email);
   const todayStr = new Date().toISOString().split("T")[0];
 
-  // 1. Open tasks
   const taskSel = buildSelector("Tasks", [
-    `[AssigneeEmail] = "${rowId}"`,
+    `[AssigneeEmail] = ${lit(rowId)}`,
     `IN([Status], {"To Do", "In Progress", "Blocked"})`
   ]);
-
-  // 2. Calendar events for today
   const eventSel = buildSelector("CalendarEvents", [
-    `[UserEmail] = "${email}"`,
+    `[UserEmail] = ${lit(email)}`,
     `[StartAt] >= "${todayStr} 00:00:00"`,
     `[StartAt] <= "${todayStr} 23:59:59"`
   ]);
-
-  // 3. Time logged today
   const timeSel = buildSelector("TimeEntries", [
-    `[CreatedBy] = "${email}"`,
+    `[CreatedBy] = ${lit(email)}`,
     `[StartAt] >= "${todayStr} 00:00:00"`
   ]);
 
   const [tasks, events, timeEntries] = await Promise.all([
-    appsheetAction("Tasks", "Find", [], taskSel ? { Selector: taskSel } : {}),
-    appsheetAction("CalendarEvents", "Find", [], eventSel ? { Selector: eventSel } : {}),
-    appsheetAction("TimeEntries", "Find", [], timeSel ? { Selector: timeSel } : {})
+    appsheetAction("Tasks", "Find", [], { Selector: taskSel }),
+    appsheetAction("CalendarEvents", "Find", [], { Selector: eventSel }),
+    appsheetAction("TimeEntries", "Find", [], { Selector: timeSel }),
   ]);
 
   return {
@@ -1271,68 +1436,62 @@ async function handleGetDailyDigest(args: { user_email?: string }) {
 }
 
 async function handleGetActiveTimer(args: { created_by?: string }) {
-  const email = args.created_by || getCurrentUserEmail();
-  if (!email) throw new Error("created_by is required (and could not be automatically detected).");
-  const selector = `Filter(TimeEntries, AND([CreatedBy] = "${email}", ISBLANK([EndAt])))`;
+  const { email } = await targetPerson(args.created_by, "timers");
+  const selector = `Filter(TimeEntries, AND([CreatedBy] = ${lit(email)}, ISBLANK([EndAt])))`;
   const timers = await appsheetAction("TimeEntries", "Find", [], { Selector: selector }) as Record<string, unknown>[];
   if (!Array.isArray(timers) || timers.length === 0) return { active: false, timer: null };
   return { active: true, timer: timers[0] };
 }
 
 async function handleSearchTasks(args: { query: string; status?: string; assignee_email?: string }) {
-  const filters: string[] = [`CONTAINS(LOWER([TaskName]), LOWER("${args.query}"))`];
-  if (args.status) filters.push(`[Status] = "${args.status}"`);
+  const filters: string[] = [`CONTAINS(LOWER([TaskName]), LOWER(${lit(args.query)}))`];
+  if (args.status) filters.push(`[Status] = ${lit(args.status)}`);
   if (args.assignee_email) {
     const rowId = await resolvePeopleRowId(args.assignee_email);
-    filters.push(`[AssigneeEmail] = "${rowId}"`);
+    filters.push(`[AssigneeEmail] = ${lit(rowId)}`);
   }
-  return appsheetAction("Tasks", "Find", [], { Selector: buildSelector("Tasks", filters) });
+  return appsheetAction("Tasks", "Find", [], { Selector: buildSelector("Tasks", await restrictTasks(filters)) });
 }
 
 async function handleGetOverdueTasks(args: { assignee_email?: string; project_id?: string }) {
   const today = new Date().toISOString().split("T")[0];
   const filters: string[] = [
-    `[DueDate] < "${today}"`,
+    `[DueDate] < ${lit(today)}`,
     `NOT(IN([Status], {"Completed"}))`,
     `NOT(ISBLANK([DueDate]))`,
   ];
   if (args.assignee_email) {
     const rowId = await resolvePeopleRowId(args.assignee_email);
-    filters.push(`[AssigneeEmail] = "${rowId}"`);
+    filters.push(`[AssigneeEmail] = ${lit(rowId)}`);
   }
-  if (args.project_id) filters.push(`[ProjectID] = "${args.project_id}"`);
-  return appsheetAction("Tasks", "Find", [], { Selector: buildSelector("Tasks", filters) });
+  if (args.project_id) filters.push(`[ProjectID] = ${lit(args.project_id)}`);
+  return appsheetAction("Tasks", "Find", [], { Selector: buildSelector("Tasks", await restrictTasks(filters)) });
 }
 
 async function handleReassignTask(args: { task_id: string; assignee_email: string }) {
+  await assertTaskAccess(args.task_id);
   const rowId = await resolvePeopleRowId(args.assignee_email);
   return appsheetAction("Tasks", "Edit", [{ TaskID: args.task_id, AssigneeEmail: rowId }]);
 }
 
-async function handleApprovePtoRequest(args: { request_id: string; reviewed_by?: string; notes?: string }) {
-  const reviewedBy = args.reviewed_by || getCurrentUserEmail();
-  if (!reviewedBy) throw new Error("reviewed_by is required (and could not be automatically detected).");
+async function reviewPtoRequest(args: { request_id: string; notes?: string }, status: "Approved" | "Rejected") {
+  const admin = await requireAdmin(`${status === "Approved" ? "approve" : "reject"} PTO requests`);
   const row: Record<string, unknown> = {
     RequestID: args.request_id,
-    Status: "Approved",
-    ReviewedBy: reviewedBy,
+    Status: status,
+    ReviewedBy: admin.email, // always the signed-in admin, for the audit trail
     ReviewedAt: nowIso(),
   };
   if (args.notes) row.ReviewNotes = args.notes;
   return appsheetAction("PTO_Requests", "Edit", [row]);
 }
 
-async function handleRejectPtoRequest(args: { request_id: string; reviewed_by?: string; notes?: string }) {
-  const reviewedBy = args.reviewed_by || getCurrentUserEmail();
-  if (!reviewedBy) throw new Error("reviewed_by is required (and could not be automatically detected).");
-  const row: Record<string, unknown> = {
-    RequestID: args.request_id,
-    Status: "Rejected",
-    ReviewedBy: reviewedBy,
-    ReviewedAt: nowIso(),
-  };
-  if (args.notes) row.ReviewNotes = args.notes;
-  return appsheetAction("PTO_Requests", "Edit", [row]);
+async function handleApprovePtoRequest(args: { request_id: string; notes?: string }) {
+  return reviewPtoRequest(args, "Approved");
+}
+
+async function handleRejectPtoRequest(args: { request_id: string; notes?: string }) {
+  return reviewPtoRequest(args, "Rejected");
 }
 
 function getMondayOfCurrentWeek(): string {
@@ -1345,15 +1504,14 @@ function getMondayOfCurrentWeek(): string {
 }
 
 async function handleGetMyTimeSummary(args: { user_email?: string; from_date?: string; to_date?: string }) {
-  const email = args.user_email || getCurrentUserEmail();
-  if (!email) throw new Error("user_email is required (and could not be automatically detected).");
+  const { email } = await targetPerson(args.user_email, "time");
   const fromDate = args.from_date ?? getMondayOfCurrentWeek();
   const toDate   = args.to_date   ?? new Date().toISOString().split("T")[0];
 
   const filters = [
-    `[UserEmail] = "${email}"`,
-    `[Date] >= "${fromDate}"`,
-    `[Date] <= "${toDate}"`,
+    `[UserEmail] = ${lit(email)}`,
+    `[Date] >= ${lit(fromDate)}`,
+    `[Date] <= ${lit(toDate)}`,
   ];
   const rows = await appsheetAction("TimeFacts", "Find", [], { Selector: buildSelector("TimeFacts", filters) }) as Record<string, unknown>[];
 
@@ -1382,31 +1540,30 @@ async function handleGetMyTimeSummary(args: { user_email?: string; from_date?: s
 }
 
 async function handleGetWeeklyDigest(args: { user_email?: string }) {
-  const email = args.user_email || getCurrentUserEmail();
-  if (!email) throw new Error("user_email is required (and could not be automatically detected).");
-
-  const rowId     = await resolvePeopleRowId(email);
+  const person    = await targetPerson(args.user_email, "weekly digest");
+  const email     = person.email;
+  const rowId     = person.rowId || await resolvePeopleRowId(email);
   const todayStr  = new Date().toISOString().split("T")[0];
   const mondayStr = getMondayOfCurrentWeek();
 
   const taskSel = buildSelector("Tasks", [
-    `[AssigneeEmail] = "${rowId}"`,
+    `[AssigneeEmail] = ${lit(rowId)}`,
     `IN([Status], {"To Do", "In Progress", "Blocked"})`,
   ]);
   const eventSel = buildSelector("CalendarEvents", [
-    `[UserEmail] = "${email}"`,
+    `[UserEmail] = ${lit(email)}`,
     `[StartAt] >= "${mondayStr} 00:00:00"`,
     `[StartAt] <= "${todayStr} 23:59:59"`,
   ]);
   const timeSel = buildSelector("TimeEntries", [
-    `[CreatedBy] = "${email}"`,
+    `[CreatedBy] = ${lit(email)}`,
     `[StartAt] >= "${mondayStr} 00:00:00"`,
   ]);
 
   const [tasks, events, timeEntries] = await Promise.all([
-    appsheetAction("Tasks",        "Find", [], taskSel  ? { Selector: taskSel  } : {}),
-    appsheetAction("CalendarEvents","Find", [], eventSel ? { Selector: eventSel } : {}),
-    appsheetAction("TimeEntries",  "Find", [], timeSel  ? { Selector: timeSel  } : {}),
+    appsheetAction("Tasks",         "Find", [], { Selector: taskSel }),
+    appsheetAction("CalendarEvents", "Find", [], { Selector: eventSel }),
+    appsheetAction("TimeEntries",   "Find", [], { Selector: timeSel }),
   ]);
 
   return {
@@ -1420,8 +1577,8 @@ async function handleGetWeeklyDigest(args: { user_email?: string }) {
 
 async function handleGetMissions(args: { enterprise_id?: string; name_search?: string }) {
   const filters: string[] = [];
-  if (args.enterprise_id) filters.push(`[EnterpriseID] = "${args.enterprise_id}"`);
-  if (args.name_search)   filters.push(`CONTAINS(LOWER([MissionName]), LOWER("${args.name_search}"))`);
+  if (args.enterprise_id) filters.push(`[EnterpriseID] = ${lit(args.enterprise_id)}`);
+  if (args.name_search)   filters.push(`CONTAINS(LOWER([MissionName]), LOWER(${lit(args.name_search)}))`);
   const properties: Record<string, unknown> = {};
   const sel = buildSelector("Missions", filters);
   if (sel) properties.Selector = sel;
@@ -1430,8 +1587,8 @@ async function handleGetMissions(args: { enterprise_id?: string; name_search?: s
 
 async function handleGetInitiatives(args: { mission_id?: string; name_search?: string }) {
   const filters: string[] = [];
-  if (args.mission_id)  filters.push(`[MissionID] = "${args.mission_id}"`);
-  if (args.name_search) filters.push(`CONTAINS(LOWER([InitiativeName]), LOWER("${args.name_search}"))`);
+  if (args.mission_id)  filters.push(`[MissionID] = ${lit(args.mission_id)}`);
+  if (args.name_search) filters.push(`CONTAINS(LOWER([InitiativeName]), LOWER(${lit(args.name_search)}))`);
   const properties: Record<string, unknown> = {};
   const sel = buildSelector("Initiatives", filters);
   if (sel) properties.Selector = sel;
@@ -1443,15 +1600,15 @@ async function handleGetRocks(args: {
   year?: string; status?: string; scope?: string; name_search?: string;
 }) {
   const filters: string[] = [];
-  if (args.enterprise_id)  filters.push(`[EnterpriseID] = "${args.enterprise_id}"`);
-  if (args.quarter)        filters.push(`[Quarter] = "${args.quarter}"`);
-  if (args.year)           filters.push(`[Year] = "${args.year}"`);
-  if (args.status)         filters.push(`[Status] = "${args.status}"`);
-  if (args.scope)          filters.push(`[Scope] = "${args.scope}"`);
-  if (args.name_search)    filters.push(`CONTAINS(LOWER([RockName]), LOWER("${args.name_search}"))`);
+  if (args.enterprise_id)  filters.push(`[EnterpriseID] = ${lit(args.enterprise_id)}`);
+  if (args.quarter)        filters.push(`[Quarter] = ${lit(args.quarter)}`);
+  if (args.year)           filters.push(`[Year] = ${lit(args.year)}`);
+  if (args.status)         filters.push(`[Status] = ${lit(args.status)}`);
+  if (args.scope)          filters.push(`[Scope] = ${lit(args.scope)}`);
+  if (args.name_search)    filters.push(`CONTAINS(LOWER([RockName]), LOWER(${lit(args.name_search)}))`);
   if (args.assignee_email) {
     const rowId = await resolvePeopleRowId(args.assignee_email);
-    filters.push(`[AssigneeEmail] = "${rowId}"`);
+    filters.push(`[AssigneeEmail] = ${lit(rowId)}`);
   }
   const properties: Record<string, unknown> = {};
   const sel = buildSelector("Rocks", filters);
@@ -1461,21 +1618,21 @@ async function handleGetRocks(args: {
 
 async function handleGetRockDetail(args: { rock_id: string }) {
   return appsheetAction("Rocks", "Find", [], {
-    Selector: `Filter(Rocks, [RockID] = "${args.rock_id}")`,
+    Selector: `Filter(Rocks, [RockID] = ${lit(args.rock_id)})`,
   });
 }
 
 async function handleGetOverdueRocks(args: { enterprise_id?: string; assignee_email?: string }) {
   const today = new Date().toISOString().split("T")[0];
   const filters: string[] = [
-    `[DueDate] < "${today}"`,
+    `[DueDate] < ${lit(today)}`,
     `NOT(ISBLANK([DueDate]))`,
     `NOT(IN([Status], {"Done"}))`,
   ];
-  if (args.enterprise_id) filters.push(`[EnterpriseID] = "${args.enterprise_id}"`);
+  if (args.enterprise_id) filters.push(`[EnterpriseID] = ${lit(args.enterprise_id)}`);
   if (args.assignee_email) {
     const rowId = await resolvePeopleRowId(args.assignee_email);
-    filters.push(`[AssigneeEmail] = "${rowId}"`);
+    filters.push(`[AssigneeEmail] = ${lit(rowId)}`);
   }
   return appsheetAction("Rocks", "Find", [], { Selector: buildSelector("Rocks", filters) });
 }
@@ -1485,9 +1642,16 @@ async function handleCreateRock(args: {
   scope?: string; assignee_email?: string; mission_id?: string;
   due_date?: string; success_criteria?: string;
 }) {
+  const caller = await getCaller();
+  if (caller.role !== "Admin") {
+    if (args.scope === "Organizational Rock") throw new AccessDenied("Only Admins can create Organizational Rocks.");
+    const assignee = await targetPerson(args.assignee_email, "rocks");
+    args = { ...args, scope: "Individual Rock", assignee_email: assignee.email };
+  }
+
   // Get enterprise to derive its code for the RockID
   const enterprises = await appsheetAction("Enterprises", "Find", [], {
-    Selector: `Filter(Enterprises, [EnterpriseID] = "${args.enterprise_id}")`,
+    Selector: `Filter(Enterprises, [EnterpriseID] = ${lit(args.enterprise_id)})`,
   }) as Record<string, unknown>[];
   if (!Array.isArray(enterprises) || enterprises.length === 0) {
     throw new Error(`Enterprise not found: ${args.enterprise_id}. Call list_enterprises to get valid IDs.`);
@@ -1500,9 +1664,9 @@ async function handleCreateRock(args: {
   // Find existing rocks for this enterprise/year/quarter to avoid ID collision
   const existingRocks = await appsheetAction("Rocks", "Find", [], {
     Selector: buildSelector("Rocks", [
-      `[EnterpriseID] = "${args.enterprise_id}"`,
-      `[Year] = "${args.year}"`,
-      `[Quarter] = "${args.quarter}"`,
+      `[EnterpriseID] = ${lit(args.enterprise_id)}`,
+      `[Year] = ${lit(args.year)}`,
+      `[Quarter] = ${lit(args.quarter)}`,
     ]),
   }) as Record<string, unknown>[];
 
@@ -1537,8 +1701,18 @@ async function handleCreateRock(args: {
   return appsheetAction("Rocks", "Add", [row]);
 }
 
-async function handleUpdateRockStatus(args: { rock_id: string; status: string; updated_by?: string }) {
-  const updatedBy = args.updated_by || getCurrentUserEmail() || "";
+async function handleUpdateRockStatus(args: { rock_id: string; status: string }) {
+  const caller = await getCaller();
+  if (caller.role !== "Admin") {
+    const rocks = await appsheetAction("Rocks", "Find", [], {
+      Selector: `Filter(Rocks, [RockID] = ${lit(args.rock_id)})`,
+    }) as Record<string, unknown>[];
+    const rock = Array.isArray(rocks) ? rocks[0] : undefined;
+    const assignee = String(rock?.AssigneeEmail ?? "");
+    const mine = rock && ((caller.rowId !== "" && assignee === caller.rowId) || sameEmail(assignee, caller.email));
+    if (!mine) throw new AccessDenied(`You can only update Rocks assigned to you. Rock ${args.rock_id} is not one of them.`);
+  }
+  const updatedBy = caller.email; // always the signed-in person, for the audit trail
   return appsheetAction("Rocks", "Edit", [{
     RockID:            args.rock_id,
     Status:            args.status,
@@ -1550,11 +1724,11 @@ async function handleUpdateRockStatus(args: { rock_id: string; status: string; u
 async function handleGetEnterpriseVision(args: { enterprise_id?: string }) {
   const enterpriseProperties: Record<string, unknown> = {};
   if (args.enterprise_id) {
-    enterpriseProperties.Selector = `Filter(Enterprises, [EnterpriseID] = "${args.enterprise_id}")`;
+    enterpriseProperties.Selector = `Filter(Enterprises, [EnterpriseID] = ${lit(args.enterprise_id)})`;
   }
   const visionProperties: Record<string, unknown> = {};
   if (args.enterprise_id) {
-    visionProperties.Selector = `Filter(VisionPictures, [EnterpriseID] = "${args.enterprise_id}")`;
+    visionProperties.Selector = `Filter(VisionPictures, [EnterpriseID] = ${lit(args.enterprise_id)})`;
   }
   const [enterprises, visionPictures] = await Promise.all([
     appsheetAction("Enterprises", "Find", [], enterpriseProperties),
@@ -1569,21 +1743,41 @@ async function handleListEnterprises() {
 
 // ─── Server setup ───────────────────────────────────────────────────────────
 
+// Shown to the model when it connects. The key guidance is kept in the first 512 characters.
+const SERVER_INSTRUCTIONS = `Manna Family task, time, PTO and goals data from AppSheet, for the signed-in @wearemanna.org user.
+- "My tasks" → get_my_tasks. Find a task by name → search_tasks. Full task info → get_task_detail.
+- Before create_task, call get_projects and use its exact ProjectID. Never invent IDs.
+- Use find_person to turn a name into an email.
+- Non-admins can only see and change their own tasks, time, PTO and calendar; say so if a tool refuses.
+- Confirm with the user before any tool that changes data.`;
+
+// Runs fn with the signed-in user (from the OAuth token) available to every handler.
+function withUser<T>(email: unknown, fn: () => Promise<T>): Promise<T> {
+  return typeof email === "string" ? requestContext.run({ email }, fn) : fn();
+}
+
+async function toolsFor(): Promise<Tool[]> {
+  if (!getCurrentUserEmail()) return annotatedTools;
+  try {
+    const caller = await getCaller();
+    if (caller.role === "Admin") return annotatedTools;
+  } catch {
+    // If the role can't be read, fall back to the non-admin list.
+  }
+  return annotatedTools.filter((t) => !ADMIN_ONLY_TOOLS.has(t.name));
+}
+
 export function createServer(): Server {
 const server = new Server(
-  { name: "manna-family-appsheet", version: "1.5.0" },
-  { capabilities: { tools: {} } }
+  { name: "manna-family-appsheet", version: "1.6.0" },
+  { capabilities: { tools: {} }, instructions: SERVER_INSTRUCTIONS }
 );
 
-server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: annotatedTools }));
+server.setRequestHandler(ListToolsRequestSchema, async (_request, extra) =>
+  withUser(extra.authInfo?.extra?.email, async () => ({ tools: await toolsFor() })));
 
-server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
-  const email = extra.authInfo?.extra?.email;
-  if (typeof email === "string") {
-    return requestUser.run(email, () => callTool(request.params));
-  }
-  return callTool(request.params);
-});
+server.setRequestHandler(CallToolRequestSchema, async (request, extra) =>
+  withUser(extra.authInfo?.extra?.email, () => callTool(request.params)));
 
 return server;
 }
@@ -1601,7 +1795,7 @@ async function callTool(params: { name: string; arguments?: Record<string, unkno
       case "create_record":       result = await handleCreateRecord(a as never); break;
       case "update_record":       result = await handleUpdateRecord(a as never); break;
       case "delete_record":       result = await handleDeleteRecord(a as never); break;
-      case "find_person":         result = await handleFindPerson(a as never); break;
+      case "find_person":         result = await handleFindPersonTool(a as never); break;
       case "get_projects":        result = await handleGetProjects(a as never); break;
       case "create_task":         result = await handleCreateTask(a as never); break;
       case "log_time":            result = await handleLogTime(a as never); break;
@@ -1642,12 +1836,27 @@ async function callTool(params: { name: string; arguments?: Record<string, unkno
       default: throw new Error(`Unknown tool: ${name}`);
     }
 
+    if (LIST_TOOLS.has(name)) {
+      // AppSheet answers an empty Find with an empty body.
+      if (result === "" || result === null || result === undefined) result = [];
+      if (!Array.isArray(result)) throw new Error(`Unexpected AppSheet response: ${JSON.stringify(result).slice(0, 300)}`);
+      return {
+        content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
+        structuredContent: { items: result },
+      };
+    }
+    const structured = result && typeof result === "object" && !Array.isArray(result)
+      ? result as Record<string, unknown>
+      : Array.isArray(result) ? { items: result } : undefined;
     return {
       content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
+      ...(structured && { structuredContent: structured }),
     };
   } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    console.error(`MCP tool ${name} by ${getCurrentUserEmail() ?? "unknown"} ${error instanceof AccessDenied ? "DENIED" : "FAILED"}: ${message}`);
     return {
-      content: [{ type: "text", text: `Error: ${error instanceof Error ? error.message : String(error)}` }],
+      content: [{ type: "text", text: error instanceof AccessDenied ? `Access denied: ${message}` : `Error: ${message}` }],
       isError: true,
     };
   }
@@ -1667,7 +1876,7 @@ async function main() {
   }
   const transport = new StdioServerTransport();
   await createServer().connect(transport);
-  console.error("✅ Manna Family AppSheet MCP Server running (v1.5.0)");
+  console.error("✅ Manna Family AppSheet MCP Server running (v1.6.0)");
 }
 
 main().catch((err) => {

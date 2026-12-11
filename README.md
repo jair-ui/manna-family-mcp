@@ -90,6 +90,31 @@ That's it! You should now see the Manna Family tools available in Claude.
 
 ---
 
+## Using Manna in ChatGPT
+
+1. In ChatGPT, switch to **Work** at the top of the screen. Plugins are not available in **Chat**.
+2. Type `@Manna`, pick **Manna**, and ask, for example, "show my tasks".
+3. The first time, ChatGPT asks you to sign in with your **@wearemanna.org** Google account.
+
+**What you can see** depends on your role in the People table:
+
+- **User:** your own tasks (assigned to you or created by you), time, PTO and calendar, plus shared info such as projects, missions, Rocks, holidays and the PTO policy. Anything you change is recorded under your name.
+- **Admin:** everything, including the whole team's workload, approving or rejecting PTO, and the raw table tools.
+
+If ChatGPT says it has no Manna tools, check that you're in **Work**, then start a new chat.
+
+## For maintainers
+
+- `npm test` builds the server and runs `test/smoke.mjs`. It checks the MCP handshake, the tool list and the Admin/User access rules against a mock AppSheet, so it needs no credentials.
+- Every request is logged with the signed-in user, for example `MCP /mcp tools/call get_my_tasks by jair@wearemanna.org -> 200`. Refused actions are logged as `DENIED`.
+- **Automatic deploys:** `.github/workflows/deploy.yml` deploys `main` to Cloud Run after the tests pass. It stays off until the repository variables `GCP_WORKLOAD_IDENTITY_PROVIDER` and `GCP_SERVICE_ACCOUNT` are set (Workload Identity Federation, so no key is stored in GitHub). Until then, deploy by hand:
+
+  ```bash
+  gcloud run deploy manna-family-mcp --source . --region us-central1 --project lateral-ceiling-516614-b4
+  ```
+
+- After changing tool names or descriptions, open the plugin in the ChatGPT admin console and click **Refresh**.
+
 ## Security note
 
 Your AppSheet Access Key is stored **locally on your machine only** in the Claude Desktop config file (`~/Library/Application Support/Claude/claude_desktop_config.json`). It is never committed to git or sent anywhere except directly to AppSheet's API when Claude uses a tool.
